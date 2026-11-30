@@ -23,33 +23,69 @@ import type { Database } from "../lib/types";
 // latter automatically for `next build` and `next start`, so a local build
 // would silently target production. Next never loads .env.prod; only these
 // scripts do, and only when asked.
+//
+// --ci is the one exception: the GitHub transcription workflow. It reads its
+// keys from GitHub Secrets (already in the environment), never from a file,
+// and it only switches on inside GitHub Actions. GITHUB_ACTIONS and CI are
+// set by the runner, so a stray --ci on a laptop refuses rather than quietly
+// skipping the production confirmation below.
 // ---------------------------------------------------------------------------
-export const PROD = process.argv.includes("--prod");
-export const ENV_FILE = PROD ? ".env.prod" : ".env.local";
+export const CI_MODE = process.argv.includes("--ci");
 
-if (!existsSync(ENV_FILE)) {
+if (CI_MODE) {
+  if (process.env.GITHUB_ACTIONS !== "true" || process.env.CI !== "true") {
+    console.error("\n--ci only runs inside GitHub Actions. On a computer, leave it off.\n");
+    process.exit(1);
+  }
+  if (process.argv.includes("--prod")) {
+    console.error("\n--ci and --prod do not go together: --ci takes its keys from GitHub Secrets.\n");
+    process.exit(1);
+  }
+}
+
+export const ENV_FILE = CI_MODE
+  ? "GitHub Secrets"
+  : process.argv.includes("--prod")
+    ? ".env.prod"
+    : ".env.local";
+
+if (!CI_MODE) {
+  if (!existsSync(ENV_FILE)) {
+    console.error(
+      process.argv.includes("--prod")
+        ? `\n--prod needs ${ENV_FILE} with the production project's keys. It does not exist.\n`
+        : `\n${ENV_FILE} is missing. Copy .env.example and fill in the dev project's keys.\n`,
+    );
+    process.exit(1);
+  }
+
+  config({ path: ENV_FILE, override: true });
+}
+
+export const PROJECT_REF = projectRefFromUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
+
+/** In CI mode there is no flag: it is whichever project the secrets name. */
+export const PROD = CI_MODE
+  ? PROJECT_REF === PROD_PROJECT_REF
+  : process.argv.includes("--prod");
+
+if (CI_MODE && PROJECT_REF !== PROD_PROJECT_REF && PROJECT_REF !== DEV_PROJECT_REF) {
   console.error(
-    PROD
-      ? `\n--prod needs ${ENV_FILE} with the production project's keys. It does not exist.\n`
-      : `\n${ENV_FILE} is missing. Copy .env.example and fill in the dev project's keys.\n`,
+    "\nThe SUPABASE_URL secret is not either of this app's Supabase projects. Refusing to run.\n",
   );
   process.exit(1);
 }
 
-config({ path: ENV_FILE, override: true });
-
-export const PROJECT_REF = projectRefFromUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
-
 // The file and the flag have to agree. Either mismatch is a misconfiguration
 // that would otherwise write to the wrong place without a word.
-if (PROD && PROJECT_REF !== PROD_PROJECT_REF) {
+if (!CI_MODE && PROD && PROJECT_REF !== PROD_PROJECT_REF) {
   console.error(
     `\n--prod loaded ${ENV_FILE}, but it points at "${PROJECT_REF ?? "an unrecognised URL"}", ` +
       `not the production project (${PROD_PROJECT_REF}). Refusing to run.\n`,
   );
   process.exit(1);
 }
-if (!PROD && PROJECT_REF === PROD_PROJECT_REF) {
+if (!CI_MODE && !PROD && PROJECT_REF === PROD_PROJECT_REF) {
   console.error(
     `\n${ENV_FILE} points at the PRODUCTION project (${PROD_PROJECT_REF}).\n` +
       `Local runs should use the dev project (${DEV_PROJECT_REF}). If you meant to touch\n` +
@@ -96,6 +132,11 @@ export function printEnvironmentBanner(): void {
     return;
   }
 
+  if (CI_MODE) {
+    console.log(`PRODUCTION - project ${PROJECT_REF}, keys from ${ENV_FILE}, in GitHub Actions`);
+    return;
+  }
+
   console.log(`\n${RULE}`);
   console.log("!!");
   console.log(`!!   PRODUCTION   -   project ${PROJECT_REF}`);
@@ -115,9 +156,20 @@ export function printEnvironmentBanner(): void {
  * point is to make someone read which project they are about to change. There
  * is no flag to skip it — a production write always has a person at the
  * keyboard — and with no terminal to ask, it refuses.
+ *
+ * The one exception is CI mode, which only exists inside GitHub Actions
+ * (checked at the top of this file) and only runs the uploaded-recording
+ * path. That path's own safeguards stand in for the person: it processes a
+ * meeting only in "uploaded" status, and refuses any meeting that already
+ * has words, so it can never replace edited, hand-made or reviewed work.
  */
 export async function confirmProductionWrite(what: string): Promise<void> {
   if (!PROD) return;
+
+  if (CI_MODE) {
+    console.log("CI mode: running inside GitHub Actions, so the typed confirmation is skipped.");
+    return;
+  }
 
   printEnvironmentBanner();
   console.log(`!! PRODUCTION (${PROJECT_REF}) — confirm before anything is written.`);
