@@ -10,6 +10,7 @@ import {
   type MarkerForExport,
 } from "@/lib/marker-export";
 import type { Marker, MarkerKind, Meeting, MeetingFormat } from "@/lib/types";
+import { RecordingUpload, type RecordingUploadMeeting } from "@/components/recording-upload";
 
 import {
   deleteMarker,
@@ -60,6 +61,8 @@ type Props = {
   people: ConsolePerson[];
   initialMarkers: Marker[];
   today: string;
+  /** The upload step for this meeting, shown once it has ended. */
+  recording: RecordingUploadMeeting | null;
 };
 
 function storageKey(meetingId: string) {
@@ -126,7 +129,7 @@ const KIND_LABEL: Record<MarkerKind, string> = {
   end: "End of last word",
 };
 
-export function ConsoleClient({ meeting, people, initialMarkers, today }: Props) {
+export function ConsoleClient({ meeting, people, initialMarkers, today, recording }: Props) {
   const router = useRouter();
   const [meetingId, setMeetingId] = useState(meeting?.id ?? null);
   const [meetingDate, setMeetingDate] = useState(meeting?.date ?? today);
@@ -137,6 +140,10 @@ export function ConsoleClient({ meeting, people, initialMarkers, today }: Props)
     meeting?.recording_started_at ?? null,
   );
   const [ended, setEnded] = useState(meeting?.status === "complete");
+  // Once a recording is on its way, new markers would never be transcribed;
+  // meeting_recording_guard refuses the reopen in the database as well.
+  const canReopen =
+    !recording?.recordingStatus || recording.recordingStatus === "failed";
 
   const [markers, setMarkers] = useState<LocalMarker[]>(() =>
     initialMarkers.map(fromRow),
@@ -567,9 +574,11 @@ export function ConsoleClient({ meeting, people, initialMarkers, today }: Props)
     setEnded(true);
     setMessage(
       result.data.settled > 0
-        ? `Meeting ended. ${result.data.settled} marker${result.data.settled === 1 ? "" : "s"} still waiting for a name became “to be confirmed”.`
-        : "Meeting ended.",
+        ? `Meeting ended. ${result.data.settled} marker${result.data.settled === 1 ? "" : "s"} still waiting for a name became “to be confirmed”. Next, upload the recording below.`
+        : "Meeting ended. Next, upload the recording below.",
     );
+    // Picks up the upload step, which needs the meeting's ended state.
+    router.refresh();
   }
 
   async function onReopen() {
@@ -744,8 +753,9 @@ export function ConsoleClient({ meeting, people, initialMarkers, today }: Props)
         <div className="rounded-xl border border-stone-300 bg-stone-50 px-4 py-4 text-sm">
           <p className="font-medium">This meeting has ended — it is read-only.</p>
           <p className="mt-1 text-muted">
-            You can still correct marker times, assign names and export. Reopen it
-            if it was ended by mistake.
+            {canReopen
+              ? "You can still correct marker times, assign names and export. Reopen it if it was ended by mistake."
+              : "Its recording has been sent for transcription, so it can no longer be reopened."}
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             <Link
@@ -754,15 +764,19 @@ export function ConsoleClient({ meeting, people, initialMarkers, today }: Props)
             >
               Start a new meeting
             </Link>
-            <button
-              onClick={onReopen}
-              className="rounded-lg border border-line bg-white px-4 py-2 text-sm font-medium"
-            >
-              Reopen this one
-            </button>
+            {canReopen ? (
+              <button
+                onClick={onReopen}
+                className="rounded-lg border border-line bg-white px-4 py-2 text-sm font-medium"
+              >
+                Reopen this one
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
+
+      {ended && recording ? <RecordingUpload meeting={recording} /> : null}
 
       {rejectedCount > 0 ? (
         <p className="rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-800">
@@ -1020,12 +1034,6 @@ export function ConsoleClient({ meeting, people, initialMarkers, today }: Props)
           )}
         </div>
 
-        {meetingId ? (
-          <p className="border-t border-line pt-3 font-mono text-xs break-all text-muted">
-            npm run transcribe -- --meeting {meetingId} --recording recordings/
-            {meetingDate}-meeting.m4a
-          </p>
-        ) : null}
       </div>
     </div>
   );

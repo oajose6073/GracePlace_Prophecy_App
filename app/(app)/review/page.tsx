@@ -6,7 +6,9 @@ import { fetchWords } from "@/lib/words";
 import { canDelete } from "@/lib/types";
 
 import { ConfirmButton } from "@/components/confirm-button";
-import type { GuestWord } from "@/lib/types";
+import { RecordingUpload } from "@/components/recording-upload";
+import { uploadBlocker } from "@/lib/recordings";
+import type { GuestWord, RecordingStatus } from "@/lib/types";
 
 import { AddWordForm } from "./add-word-form";
 import { GuestSection } from "./guest-section";
@@ -44,8 +46,13 @@ export default async function ReviewPage({
   const person = await requireWriter();
   const supabase = await createClient();
 
-  const [{ data: meetings }, { data: people }, pending, { data: guestRows }] =
-    await Promise.all([
+  const [
+    { data: meetings },
+    { data: people },
+    pending,
+    { data: guestRows },
+    { data: endedMeetings },
+  ] = await Promise.all([
       supabase.from("meeting").select("id, date, format").order("date", { ascending: false }),
         supabase
         .from("person")
@@ -57,6 +64,18 @@ export default async function ReviewPage({
         .from("guest_word")
         .select("*, meeting:meeting!guest_word_meeting_id_fkey ( date )")
         .order("expires_at"),
+      // Ended meetings, for the upload step and how their transcription is going.
+      supabase
+        .from("meeting")
+        .select(
+          `id, date, format, status, recording_started_at, recording_status,
+           recording_error, recording_path, recording_status_at,
+           marker(count), word(count), guest_word(count)`,
+        )
+        .eq("status", "complete")
+        .order("date", { ascending: false })
+        .order("created_at", { ascending: false })
+        .limit(20),
     ]);
 
   const guests = (guestRows ?? []) as unknown as (GuestWord & {
@@ -88,6 +107,7 @@ export default async function ReviewPage({
     .filter((p) => !p.is_congregation)
     .map((p) => ({ id: p.id, label: p.removed_at ? `${p.name} (removed)` : p.name }));
   const today = todayInChurchTimeZone();
+  const recordings = meetingRecordings(endedMeetings ?? [], pending);
 
   return (
     <div className="space-y-6">
@@ -107,6 +127,20 @@ export default async function ReviewPage({
         <p className="rounded-lg border border-red-300 bg-red-50 px-4 py-2.5 text-sm text-red-800">
           {error}
         </p>
+      ) : null}
+
+      {recordings.length > 0 ? (
+        <section className="space-y-3">
+          <h2 className="text-base font-semibold">Meeting recordings</h2>
+          {recordings.map((r) => (
+            <RecordingUpload
+              key={r.id}
+              title={`${formatDate(r.date)} · ${r.format}`}
+              meeting={r.upload}
+              showReviewLink={false}
+            />
+          ))}
+        </section>
       ) : null}
 
       {/* Meetings must exist before a word can hang off one. */}
@@ -476,4 +510,71 @@ async function ApprovedSection({
       </ul>
     </section>
   );
+}
+
+/** "Ready" meetings stay listed this long, so the admin sees it finished. */
+const READY_SHOWN_DAYS = 14;
+
+/**
+ * The ended meetings worth showing in "Meeting recordings": any whose
+ * recording is uploaded, transcribing or failed; any still waiting for one;
+ * and recently finished ones.
+ */
+function meetingRecordings(
+  rows: unknown[],
+  pending: { meeting_id: string }[],
+) {
+  type Row = {
+    id: string;
+    date: string;
+    format: string;
+    status: string;
+    recording_started_at: string | null;
+    recording_status: RecordingStatus | null;
+    recording_error: string | null;
+    recording_path: string | null;
+    recording_status_at: string | null;
+    marker: { count: number }[];
+    word: { count: number }[];
+    guest_word: { count: number }[];
+  };
+
+  const readyCutoff = Date.now() - READY_SHOWN_DAYS * 24 * 60 * 60 * 1000;
+
+  return (rows as Row[]).flatMap((m) => {
+    const meeting = {
+      status: m.status,
+      recording_started_at: m.recording_started_at,
+      recording_status: m.recording_status,
+      markerCount: m.marker?.[0]?.count ?? 0,
+      wordCount: (m.word?.[0]?.count ?? 0) + (m.guest_word?.[0]?.count ?? 0),
+    };
+    const blocker = uploadBlocker(meeting);
+
+    const show =
+      m.recording_status === "uploaded" ||
+      m.recording_status === "transcribing" ||
+      m.recording_status === "failed" ||
+      (m.recording_status === null && blocker === null) ||
+      (m.recording_status === "ready" &&
+        Date.parse(m.recording_status_at ?? "") > readyCutoff);
+
+    if (!show) return [];
+
+    return [
+      {
+        id: m.id,
+        date: m.date,
+        format: m.format,
+        upload: {
+          id: m.id,
+          recordingStatus: m.recording_status,
+          recordingError: m.recording_error,
+          hasRecording: Boolean(m.recording_path),
+          blocker,
+          pendingWordCount: pending.filter((w) => w.meeting_id === m.id).length,
+        },
+      },
+    ];
+  });
 }

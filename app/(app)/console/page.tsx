@@ -2,8 +2,9 @@ import Link from "next/link";
 
 import { requireWriter } from "@/lib/auth";
 import { formatTimeInChurchTimeZone, todayInChurchTimeZone } from "@/lib/church";
+import { RECORDING_STATUS_LABEL, uploadBlocker } from "@/lib/recordings";
 import { createClient } from "@/lib/supabase/server";
-import { sortRecipients, type Marker } from "@/lib/types";
+import { sortRecipients, type Marker, type RecordingStatus } from "@/lib/types";
 
 import { ConsoleClient } from "./console-client";
 
@@ -52,20 +53,36 @@ export default async function ConsolePage({
   // is identified by id, never by date.
   const { data: recent } = await supabase
     .from("meeting")
-    .select("id, date, format, status, recording_started_at, created_at, marker(count)")
+    .select(
+      `id, date, format, status, recording_started_at, created_at,
+       recording_status, recording_error, recording_path,
+       marker(count), word(count), guest_word(count)`,
+    )
     .order("date", { ascending: false })
     .order("created_at", { ascending: false })
     .limit(RECENT_LIMIT);
 
-  const recentMeetings = (recent ?? []).map((m) => ({
-    id: m.id,
-    date: m.date,
-    format: m.format,
-    status: m.status,
-    recording_started_at: m.recording_started_at,
-    markerCount:
-      (m as unknown as { marker: { count: number }[] }).marker?.[0]?.count ?? 0,
-  }));
+  type Counts = {
+    marker: { count: number }[];
+    word: { count: number }[];
+    guest_word: { count: number }[];
+  };
+
+  const recentMeetings = (recent ?? []).map((m) => {
+    const counts = m as unknown as Counts;
+    return {
+      id: m.id,
+      date: m.date,
+      format: m.format,
+      status: m.status,
+      recording_started_at: m.recording_started_at,
+      recording_status: m.recording_status as RecordingStatus | null,
+      recording_error: m.recording_error,
+      hasRecording: Boolean(m.recording_path),
+      markerCount: counts.marker?.[0]?.count ?? 0,
+      wordCount: (counts.word?.[0]?.count ?? 0) + (counts.guest_word?.[0]?.count ?? 0),
+    };
+  });
 
   // ?new=1 always shows the start form, whatever else is going on.
   // Otherwise: the explicitly requested meeting, then the most recent one that
@@ -117,6 +134,19 @@ export default async function ConsolePage({
         people={sortRecipients(people ?? [])}
         initialMarkers={(markers ?? []) as Marker[]}
         today={today}
+        recording={
+          meeting
+            ? {
+                id: meeting.id,
+                recordingStatus: meeting.recording_status,
+                recordingError: meeting.recording_error,
+                hasRecording: meeting.hasRecording,
+                blocker: uploadBlocker(meeting),
+                // The console does not load word statuses; the review page does.
+                pendingWordCount: null,
+              }
+            : null
+        }
       />
 
       {recentMeetings.length > 0 ? (
@@ -156,6 +186,19 @@ export default async function ConsolePage({
                   >
                     {STATUS_LABEL[m.status] ?? m.status}
                   </span>
+                  {m.recording_status ? (
+                    <span
+                      className={`rounded px-2 py-0.5 text-xs ${
+                        m.recording_status === "failed"
+                          ? "bg-red-100 text-red-800"
+                          : m.recording_status === "ready"
+                            ? "bg-emerald-100 text-emerald-900"
+                            : "bg-amber-100 text-amber-900"
+                      }`}
+                    >
+                      {RECORDING_STATUS_LABEL[m.recording_status]}
+                    </span>
+                  ) : null}
                   <span className="text-xs text-muted">
                     {formatStartedAt(m.recording_started_at)} ·{" "}
                     {m.markerCount} marker{m.markerCount === 1 ? "" : "s"}
