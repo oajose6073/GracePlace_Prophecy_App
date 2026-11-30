@@ -7,7 +7,7 @@ export const metadata = {
   description: `How ${CHURCH_NAME} stores and protects prophetic words recorded in its meetings.`,
 };
 
-const LAST_UPDATED = "6 October 2026";
+const LAST_UPDATED = "29 November 2026";
 
 /**
  * The church's contact address, from RESEND_REPLY_TO — the same mailbox a
@@ -69,10 +69,13 @@ export default function PrivacyPage() {
             it, and the date of the meeting.
           </p>
           <p>
-            <strong>The full meeting recording</strong> is kept only on the
-            computer of the person who prepares the words, and is deleted once
-            the words have been reviewed, at the latest within 30 days. It is
-            never uploaded to this app.
+            <strong>The full meeting recording</strong> is uploaded to the app
+            for a short time after the meeting, so the words can be prepared
+            from it. It is stored privately: only pastors and editors can
+            upload it, and members can never see, play or download it. It is
+            deleted as soon as the words have been prepared. If that does not
+            succeed, it is deleted automatically within seven days of being
+            uploaded.
           </p>
         </Section>
 
@@ -101,10 +104,16 @@ export default function PrivacyPage() {
 
         <Section title="How words are transcribed">
           <p>
+            The recording is processed on GitHub&apos;s servers, which cut it
+            into one short clip per word. Their copy is deleted when the
+            processing finishes, and the records GitHub keeps of each run hold
+            only counts, never what was said or anyone&apos;s name.
+          </p>
+          <p>
             Each audio clip is sent to OpenAI&apos;s transcription service to be
             turned into text, along with the list of members&apos; names so it
-            spells them correctly. The full meeting recording is never sent;
-            only the clip for each word.
+            spells them correctly. The full meeting recording is never sent to
+            OpenAI; only the clip for each word.
           </p>
           <p>
             Every transcript is then read and corrected by a person before
@@ -146,9 +155,11 @@ export default function PrivacyPage() {
 
         <Section title="Services we use">
           <p>
-            The app is hosted by Vercel. Member details, words and audio clips
-            are stored with Supabase. Guest emails are sent through Resend.
-            Transcription is done by OpenAI, as described above.
+            The app is hosted by Vercel. Member details, words, audio clips and
+            the temporary meeting recording are stored with Supabase. Guest
+            emails, and the notice to pastors that words are ready, are sent
+            through Resend. Recordings are processed on GitHub, and
+            transcription is done by OpenAI, as described above.
           </p>
         </Section>
 
