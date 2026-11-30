@@ -13,6 +13,9 @@ This repository implements two phases from [SPEC.md](SPEC.md):
   keyword hints, and publishes them as pending words. See §6. Written in
   TypeScript rather than the Python the spec suggests, so it shares the
   existing `lib/` types and Supabase client.
+- **Phase 5 — Upload and transcribe in the app.** Admins upload the meeting
+  recording after ending the meeting, and a GitHub Actions workflow
+  transcribes it, emails the reviewers, and deletes the recording. See §6.5.
 
 Not built yet: the live operator console and the guest email flow (Phase 3),
 and moving the worker to Lambda (Phase 4). The `guest_word` table exists so
@@ -89,6 +92,14 @@ There are two migrations, applied in filename order:
 8. [`20261004000800_segment_audio.sql`](supabase/migrations/20261004000800_segment_audio.sql)
    — `segment.audio_clip_path`, so a word made of several segments has audio
    for all of them and can be rebuilt later. See §6.
+
+The Phase 3 migrations (`20261005…`, `20261006…`) follow, then:
+
+- [`20261129000100_recording_upload.sql`](supabase/migrations/20261129000100_recording_upload.sql)
+  — Phase 5. The private `meeting-recordings` bucket (50 MB, editors and
+  admins only, no member policy at all), `meeting.recording_status` and its
+  companions, and `meeting_recording_guard`, which lets a signed-in user move
+  a meeting only to "uploaded". See §6.5.
 
 None of them grants anything to `anon`; the second adds a default-privileges
 rule that keeps future tables that way too.
@@ -300,6 +311,92 @@ real run ends with a reminder that it exists.
 npm run transcribe:clean                      # deletes output folders over 30 days old
 npm run transcribe:clean -- --days 7 --dry-run
 ```
+
+### 6.5 Uploading a recording in the app (Phase 5)
+
+No terminal step for admins. After the meeting:
+
+1. The operator taps **End meeting** in the console. An **Upload recording**
+   step appears under it. The same step is under **Meeting recordings** at
+   the top of the review queue, for every ended meeting still waiting.
+2. They pick the file (MP3, M4A, WAV, WebM, OGG or MP4, up to **50 MB**).
+   From Zoom, that is the audio-only `.m4a`, not the video. A bigger file is
+   refused before upload with a sentence saying exactly that.
+3. The file goes straight from the browser to the private
+   `meeting-recordings` bucket with a progress bar, then a server action
+   sets the meeting to **Uploaded** and calls GitHub's `repository_dispatch`
+   (event `transcribe-meeting`, payload `{ meeting_id }`).
+4. [`.github/workflows/transcribe.yml`](.github/workflows/transcribe.yml)
+   runs `npm run transcribe:ci`: **Transcribing**, then **Ready for review**,
+   or **Failed** with a plain reason and a **Try again** button.
+
+The statuses live in `meeting.recording_status`, separate from
+`meeting.status` (the console's own scheduled / recording / ended).
+
+| Status | Set by | What the admin sees |
+| --- | --- | --- |
+| *(none)* | — | "Upload recording" |
+| `uploaded` | the upload action | "waiting for transcription to start" (page refreshes itself) |
+| `transcribing` | the workflow | "Transcribing now…" |
+| `ready` | the workflow | "N words are waiting in the review queue" |
+| `failed` | the workflow, the dispatch action, or the daily cron | the reason, **Try again**, **Upload a different file** |
+
+`meeting_recording_guard` enforces the column in the database: a signed-in
+user can only move a meeting to `uploaded` (from nothing or `failed`, on an
+ended meeting, with a file in that meeting's folder). Everything else is the
+service role's. It also stops a meeting being reopened once its recording is
+on its way, because later taps would never be transcribed.
+
+**What the run will and will not do.** [`scripts/transcribe/uploaded.ts`](scripts/transcribe/uploaded.ts)
+uses the same cutting and publishing code as `npm run transcribe`
+([`process.ts`](scripts/transcribe/process.ts)), with these fixed safeguards:
+
+- It only touches a meeting in `uploaded` status, and claims it atomically.
+  The workflow's concurrency group is per meeting as well.
+- It refuses a meeting that already has **any** word or guest word, so it can
+  never replace edited, hand-made or reviewed work. There is no
+  `--replace-pending` here.
+- On failure it removes only what *this run* wrote (pending, `source=script`,
+  created after the claim), marks the meeting failed, and **keeps the
+  recording** so Try again works.
+- On success it sets `ready`, deletes the recording, and emails every editor
+  and admin: "N words from 5 October 2026 are ready for review", with a link
+  to `/review`. No transcript or name is in the email.
+
+**CI mode** (`--ci`, used only by `npm run transcribe:ci`) is refused unless
+`GITHUB_ACTIONS` and `CI` are both `true`. It reads keys from the
+environment instead of an env file and skips the typed project-ref
+confirmation. Nothing else is skipped.
+
+**Logs.** GitHub keeps Actions logs, so this path prints counts, ids,
+durations and fixed sentences only. Errors are reduced to their type, step,
+HTTP status and code. The message itself is never printed, because a message
+can quote a name. Clip object names use `03-word` / `05-guest`, never a name
+or guest label. No `results.json` is written, and the runner's temp folder
+(recording and clips) is deleted at the end of the run.
+
+**If a run dies** (cancelled, timed out at 60 minutes, runner lost), the
+workflow's last step undoes the half-made words and marks it failed. If even
+that does not run, the daily cron marks anything stuck in `uploaded` or
+`transcribing` for over 3 hours as failed.
+
+**Recordings never outlive 7 days.** The daily cron
+(`/api/cron/guests-expire`, now also running `sweepRecordings` in
+[lib/recording-lifecycle.ts](lib/recording-lifecycle.ts)) deletes any
+recording uploaded more than 7 days ago, whatever its status, plus any file
+in the bucket no meeting points at.
+
+**On dev**, the app does not dispatch: the workflow uses production
+secrets. The upload works and the meeting stays `uploaded`; then run the same
+code locally:
+
+```bash
+npm run transcribe -- --meeting <id> --from-storage
+```
+
+**Rerunning by hand.** Actions → Transcribe meeting → Run workflow, with the
+meeting id. It only does anything if the meeting is `uploaded`, so press
+Try again in the app first.
 
 ---
 
@@ -560,10 +657,30 @@ which project they are pointing at.
    | `RESEND_FROM` | server: guest emails |
    | `RESEND_REPLY_TO` | server: guest replies, and the `/privacy` contact |
    | `CRON_SECRET` | server: guards the daily expiry |
+   | `GITHUB_DISPATCH_TOKEN` | server: starts the transcription workflow after an upload |
 
    **Not** needed on Vercel: `OPENAI_API_KEY` (only `scripts/transcribe/`
-   reads it), `ENABLE_DEV_LOGIN`, `FFMPEG_PATH`. `SUPABASE_JWKS_URL` is no
+   reads it, on a computer or as a GitHub Secret), `ENABLE_DEV_LOGIN`,
+   `FFMPEG_PATH`. `SUPABASE_JWKS_URL` is no
    longer read by anything and can be dropped everywhere.
+
+7. **GitHub token for the dispatch.** github.com → Settings → Developer
+   settings → Fine-grained tokens → Generate. Repository access: *Only select
+   repositories* → `GracePlace_Prophecy_App`. Permissions → Repository →
+   **Contents: Read and write** (what `repository_dispatch` requires; nothing
+   else). Save it as `GITHUB_DISPATCH_TOKEN` in Vercel, Production only, and
+   note its expiry date: when it expires, uploads fail with "transcription
+   couldn't be started".
+8. **GitHub Secrets** — repo → Settings → Secrets and variables → Actions →
+   New repository secret:
+
+   | Secret | Value |
+   | --- | --- |
+   | `SUPABASE_URL` | `https://nlanzwavfsocxijjvigf.supabase.co` |
+   | `SUPABASE_SECRET_KEY` | production secret key |
+   | `OPENAI_API_KEY` | OpenAI key |
+   | `RESEND_API_KEY` | Resend key |
+   | `RESEND_FROM` | same sender as on Vercel |
 
 ### 10.2 What the deployment does on its own
 
@@ -573,6 +690,9 @@ which project they are pointing at.
   unset secret makes the route refuse rather than run unguarded. On the Hobby
   plan Vercel only promises "within the hour", so a guest word can outlive its
   `expires_at` by up to about a day.
+- **Recording cleanup** runs in the same daily cron: recordings older than 7
+  days are deleted whatever their status, stray files in the bucket go too,
+  and runs stuck for over 3 hours are marked failed. See §6.5.
 - **ffmpeg** ships only with `/review`, the one route that joins audio
   (`serverExternalPackages` + `outputFileTracingIncludes` in
   [next.config.mjs](next.config.mjs)). That function is about **81 MB** of
@@ -620,11 +740,15 @@ ever touches local files.
 - A reviewer-added segment is transcript-only — there is no clip to join in,
   so the word's audio is left unchanged and the segment is labelled
   "transcript only" in the review queue.
-- **`/privacy` makes a promise the code cannot keep on its own:** that the
-  full meeting recording is deleted once the words are reviewed, and within
-  30 days at the latest. The recording lives on the operator's machine.
-  `transcribe` prints a reminder after every run and `transcribe:clean` sweeps
-  anything older than 30 days — but only when someone runs it.
+- **`/privacy` promises an uploaded recording is deleted once the words are
+  prepared, or within 7 days.** The app keeps that: the workflow deletes it
+  on success and the daily cron sweeps anything older. On the Hobby plan the
+  cron can run up to about an hour late, so "7 days" can be 7 days and an
+  hour. A recording used with the old terminal route (`--recording <file>`)
+  still lives on the operator's computer, and only `transcribe:clean` removes
+  that.
+- The upload is a single request, not a resumable one. On a poor connection a
+  50 MB file that drops at 90% starts again from zero.
 - Resend keeps its own log of sent emails, guest emails included, under
   Resend's retention rules. The app deletes everything it holds; it cannot
   delete Resend's copy.

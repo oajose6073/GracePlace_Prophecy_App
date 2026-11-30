@@ -6,6 +6,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import type { Database } from "../../lib/types";
 import { CLIP_CONTENT_TYPE } from "../../lib/ffmpeg";
+import { RECORDINGS_BUCKET } from "../../lib/storage";
 import { AUDIO_BUCKET, wordAudioObjects } from "../../lib/word-audio";
 
 /**
@@ -361,10 +362,68 @@ export async function createGuestWord(
   return data.id;
 }
 
-export async function markMeetingRecorded(
+export type MarkTranscribedResult =
+  /** recording_status is now "ready"; `deletedUpload` if an app upload was removed. */
+  | { kind: "ready"; deletedUpload: boolean }
+  /** An app upload is queued or running; it was left alone. */
+  | { kind: "left"; recordingStatus: "uploaded" | "transcribing" }
+  | { kind: "error"; message: string };
+
+/**
+ * Records that this meeting's words have been prepared.
+ *
+ * Touches recording_status (and the app upload, if any), and never
+ * meeting.status. That column is the console's: "complete" means the
+ * meeting was ended, and setting it back to "recorded", as this used to,
+ * reopened the meeting so stray taps were accepted again.
+ *
+ * "ready" is what an app upload would have ended at, so the review queue
+ * stops offering "Upload recording" for a meeting that already has words.
+ * A meeting whose app upload is "uploaded" or "transcribing" is left alone:
+ * that run will see the words and stop on its own, and overwriting its
+ * status underneath it would hide that.
+ */
+export async function markMeetingTranscribed(
   db: SupabaseClient<Database>,
   meetingId: string,
-): Promise<void> {
-  // The full recording is never uploaded, so recording_path stays null.
-  await db.from("meeting").update({ status: "recorded" }).eq("id", meetingId);
+): Promise<MarkTranscribedResult> {
+  const { data: meeting, error } = await db
+    .from("meeting")
+    .select("recording_status, recording_path")
+    .eq("id", meetingId)
+    .maybeSingle();
+
+  if (error || !meeting) {
+    return { kind: "error", message: error?.message ?? "the meeting no longer exists" };
+  }
+
+  if (meeting.recording_status === "uploaded" || meeting.recording_status === "transcribing") {
+    return { kind: "left", recordingStatus: meeting.recording_status };
+  }
+
+  // A recording uploaded in the app and left behind by a failed run: the
+  // words now exist, so it is no longer needed, and /privacy promises it
+  // is deleted once they are prepared.
+  let deletedUpload = false;
+  if (meeting.recording_path) {
+    const { error: removeError } = await db.storage
+      .from(RECORDINGS_BUCKET)
+      .remove([meeting.recording_path]);
+    deletedUpload = !removeError;
+  }
+
+  const { error: updateError } = await db
+    .from("meeting")
+    .update({
+      recording_status: "ready",
+      recording_error: null,
+      recording_status_at: new Date().toISOString(),
+      // Kept if the delete failed, so the daily cron still removes it.
+      ...(deletedUpload ? { recording_path: null } : {}),
+    })
+    .eq("id", meetingId)
+    .or("recording_status.is.null,recording_status.in.(failed,ready)");
+
+  if (updateError) return { kind: "error", message: updateError.message };
+  return { kind: "ready", deletedUpload };
 }

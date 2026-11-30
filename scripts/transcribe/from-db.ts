@@ -21,7 +21,39 @@ export async function loadMarkersFromDatabase(
   options: { meetingId: string; recording: string },
 ): Promise<{ file: MarkersFile; recordingPath: string }> {
   const { meetingId, recording } = options;
+  const { meeting, markers: raw } = await loadMeetingMarkers(db, meetingId);
 
+  const candidates = isAbsolute(recording)
+    ? [recording]
+    : [resolve(process.cwd(), recording)];
+
+  const recordingPath = candidates.find((c) => existsSync(c) && statSync(c).isFile());
+  if (!recordingPath) {
+    throw new MarkersError(`Recording not found. Looked in:\n  ${candidates.join("\n  ")}`);
+  }
+
+  return {
+    file: {
+      meeting: { date: meeting.date, format: meeting.format },
+      recording,
+      markers: raw,
+    },
+    recordingPath,
+  };
+}
+
+/**
+ * The console's markers for one meeting, in the markers-file shape, without
+ * looking for a recording. The uploaded-recording run (uploaded.ts) downloads
+ * its recording from storage, so it has no local path to check yet.
+ */
+export async function loadMeetingMarkers(
+  db: SupabaseClient<Database>,
+  meetingId: string,
+): Promise<{
+  meeting: { date: string; format: MarkersFile["meeting"]["format"] };
+  markers: RawMarker[];
+}> {
   const { data: meeting, error: meetingError } = await db
     .from("meeting")
     .select("id, date, format, recording_started_at")
@@ -104,21 +136,5 @@ export async function loadMarkersFromDatabase(
     };
   });
 
-  const candidates = isAbsolute(recording)
-    ? [recording]
-    : [resolve(process.cwd(), recording)];
-
-  const recordingPath = candidates.find((c) => existsSync(c) && statSync(c).isFile());
-  if (!recordingPath) {
-    throw new MarkersError(`Recording not found. Looked in:\n  ${candidates.join("\n  ")}`);
-  }
-
-  return {
-    file: {
-      meeting: { date: meeting.date, format: meeting.format },
-      recording,
-      markers: raw,
-    },
-    recordingPath,
-  };
+  return { meeting: { date: meeting.date, format: meeting.format }, markers: raw };
 }

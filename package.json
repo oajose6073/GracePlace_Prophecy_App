@@ -14,6 +14,7 @@
     "transcribe": "tsx scripts/transcribe/index.ts",
     "transcribe:dry": "tsx scripts/transcribe/index.ts --dry-run",
     "transcribe:clean": "tsx scripts/transcribe/clean.ts",
+    "transcribe:ci": "tsx scripts/transcribe/ci.ts --ci",
     "guests:expire": "tsx scripts/guests-expire.ts",
     "clips:orphans": "tsx scripts/clips-orphans.ts"
   },
@@ -34,6 +35,7 @@
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "dotenv": "^16.4.7",
+    "supabase": "^3.4.0",
     "tailwindcss": "^4.1.13",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"

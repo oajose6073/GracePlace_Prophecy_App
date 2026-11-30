@@ -1,6 +1,8 @@
 ﻿export type PersonRole = "editor" | "admin" | "member";
 export type MeetingFormat = "zoom" | "in-person" | "hybrid";
 export type MeetingStatus = "scheduled" | "recorded" | "processing" | "complete";
+/** Processing an uploaded recording. Null until one is uploaded. */
+export type RecordingStatus = "uploaded" | "transcribing" | "ready" | "failed";
 export type WordStatus = "pending" | "reviewed";
 /** Which path created a word. Used by the transcribe script's --replace-pending. */
 export type WordSource = "script" | "manual" | "seed";
@@ -28,9 +30,15 @@ export type Meeting = {
   date: string;
   format: MeetingFormat;
   status: MeetingStatus;
+  /** The uploaded recording in the meeting-recordings bucket, while it exists. */
   recording_path: string | null;
   /** Set when the operator taps "Recording started"; marker times offset it. */
   recording_started_at: string | null;
+  recording_status: RecordingStatus | null;
+  /** Plain-language reason the last run failed. Never names or transcripts. */
+  recording_error: string | null;
+  recording_uploaded_at: string | null;
+  recording_status_at: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -146,6 +154,7 @@ export type Database = {
       person_role: PersonRole;
       meeting_format: MeetingFormat;
       meeting_status: MeetingStatus;
+      recording_status: RecordingStatus;
       word_status: WordStatus;
       word_source: WordSource;
       guest_send_status: GuestSendStatus;
