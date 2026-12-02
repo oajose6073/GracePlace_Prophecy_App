@@ -1,0 +1,104 @@
+# Transcribes a meeting recording an admin uploaded in the app.
+#
+# Started by the app (repository_dispatch, event "transcribe-meeting", sent by
+# lib/github-dispatch.ts after an upload or "Try again"), or by hand from the
+# Actions tab with a meeting id. The script refuses any meeting that is not
+# in "uploaded" status, so a manual rerun only works after "Try again" in the
+# app has put it back there.
+#
+# PRIVACY: GitHub keeps these logs. The script prints counts, ids and fixed
+# sentences only, never a transcript, name, guest label or email address.
+# Nothing is uploaded as an artifact, and the runner's temp folder (which
+# holds the recording and clips while it works) is deleted when the job ends.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   SUPABASE_URL          production project URL
+#   SUPABASE_SECRET_KEY   production secret (service role) key
+#   OPENAI_API_KEY
+#   RESEND_API_KEY
+#   RESEND_FROM
+name: Transcribe meeting
+
+on:
+  repository_dispatch:
+    types: [transcribe-meeting]
+  workflow_dispatch:
+    inputs:
+      meeting_id:
+        description: "Meeting id (a UUID). The meeting must be in \"uploaded\" status."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One run per meeting at a time. A second dispatch for the same meeting waits,
+# then finds it is no longer "uploaded" and stops without changing anything.
+concurrency:
+  group: transcribe-${{ github.event.client_payload.meeting_id || inputs.meeting_id }}
+  cancel-in-progress: false
+
+jobs:
+  transcribe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Passed through the environment, never written into a script with
+      # ${{ }}, so a crafted value cannot inject shell commands.
+      MEETING_ID: ${{ github.event.client_payload.meeting_id || inputs.meeting_id }}
+      NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      RESEND_FROM: ${{ secrets.RESEND_FROM }}
+      # Not a secret: where the "ready for review" email links to.
+      NEXT_PUBLIC_SITE_URL: https://words.graceplacewpg.ca
+
+    steps:
+      - name: Check the meeting id
+        run: |
+          if [[ ! "$MEETING_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+            echo "::error::That is not a meeting id."
+            exit 1
+          fi
+          echo "Meeting $MEETING_ID"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Transcribe
+        run: npm run transcribe:ci -- --meeting "$MEETING_ID"
+
+      # Only when the step above did not finish on its own terms: cancelled,
+      # timed out, or crashed before it could report. Undoes any half-made
+      # words and marks the meeting "failed" so "Try again" appears in the
+      # app. Changes nothing if the run already reported its result.
+      - name: Mark the meeting failed if the run stopped early
+        if: ${{ (failure() || cancelled()) && env.MEETING_ID != '' }}
+        run: |
+          if [[ ! "$MEETING_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+            echo "No valid meeting id, so there is nothing to mark."
+            exit 0
+          fi
+          if [ -d node_modules/tsx ]; then
+            npm run transcribe:ci -- --meeting "$MEETING_ID" --mark-failed
+          else
+            # npm ci itself failed, so nothing was written yet: just flip the
+            # status, and only from "uploaded" or "transcribing".
+            curl --fail --silent --show-error -X PATCH \
+              "$NEXT_PUBLIC_SUPABASE_URL/rest/v1/meeting?id=eq.$MEETING_ID&recording_status=in.(uploaded,transcribing)" \
+              -H "apikey: $SUPABASE_SECRET_KEY" \
+              -H "Content-Type: application/json" \
+              -d "{\"recording_status\":\"failed\",\"recording_error\":\"Transcription stopped before it finished. Please try again.\",\"recording_status_at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" \
+              > /dev/null
+            echo "Marked the meeting failed."
+          fi

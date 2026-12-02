@@ -11,9 +11,12 @@ import type { Database } from "@/lib/types";
  * pulls this in, and the key is read from SUPABASE_SECRET_KEY, which has no
  * NEXT_PUBLIC_ prefix and so is never inlined into the browser bundle.
  *
- * Only two things legitimately need it:
+ * Only a few things legitimately need it:
  *   - the auth callback, to tell "not invited" apart from a real auth failure
- *   - the seed and cleanup scripts, which create and remove auth users
+ *   - the daily cron, which has no user session
+ *   - the recording upload actions, for the two writes no signed-in user is
+ *     allowed: deleting an unwanted recording, and marking a run "failed"
+ *     when GitHub could not be reached (meeting_recording_guard)
  *
  * Everything else uses the session-scoped client in ./server.ts so that RLS
  * does the enforcing.

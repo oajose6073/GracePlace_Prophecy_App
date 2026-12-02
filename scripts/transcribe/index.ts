@@ -3,16 +3,22 @@
  * one with the member names as keyword hints, and either write the results to
  * a local folder (--dry-run) or publish them as pending words for review.
  *
- * The full recording is never uploaded. Only the cut clips reach storage.
+ * The full recording is never uploaded to the word-audio bucket. Only the
+ * cut clips reach it.
  *
  *   npm run transcribe:dry -- --markers recordings/2026-05-08.markers.json
  *   npm run transcribe     -- --markers recordings/2026-05-08.markers.json
  *   npm run transcribe     -- --meeting <id> --recording recordings/2026-05-08.m4a
+ *   npm run transcribe     -- --meeting <id> --from-storage
  *
  * Flags:
  *   --markers <path>     a markers file
  *   --meeting <id>       read the console's markers from the database instead
  *   --recording <path>   the recording, required with --meeting
+ *   --from-storage       with --meeting: process the recording an admin
+ *                        uploaded in the app, exactly as the GitHub workflow
+ *                        does (see uploaded.ts). For dev, where the workflow
+ *                        does not run.
  *   --dry-run            no database or storage writes
  *   --replace-pending    rebuild this meeting's pending words (asks first)
  *   --force              with --replace-pending, also discard hand-made work
@@ -22,50 +28,38 @@
  *   --out <dir>          output folder (default transcribe-output/)
  */
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
-import {
-  CLIP_EXTENSION,
-  assertUploadable,
-  cutClip,
-  probeDurationSeconds,
-} from "../../lib/ffmpeg";
-import { syncWordAudio } from "../../lib/word-audio";
-import { admin, confirmProductionWrite, PROD, printEnvironmentBanner } from "../lib";
+import { probeDurationSeconds } from "../../lib/ffmpeg";
+import { admin, confirmProductionWrite, printEnvironmentBanner } from "../lib";
+import { UserError } from "./errors";
 import { loadMarkersFromDatabase } from "./from-db";
-import { MarkersError, formatTime, loadMarkersFile, parseTime } from "./markers";
+import { MarkersError, formatTime, loadMarkersFile } from "./markers";
+import { loadPeople, transcriptionKeywords } from "./people";
 import {
-  describePerson,
-  loadPeople,
-  matchName,
-  transcriptionKeywords,
-  type NameIndex,
-} from "./people";
+  assertMarkersWithinRecording,
+  buildWordAudio,
+  namedLabel,
+  processMarkers,
+  resolveMarkers,
+} from "./process";
 import {
-  addSegment,
   confirm,
-  createGuestWord,
-  createWord,
   deletePendingWords,
   describePendingWord,
   findOrCreateMeeting,
   inspectMeeting,
-  markMeetingRecorded,
+  markMeetingTranscribed,
   riskyPendingWords,
-  uploadClip,
 } from "./publish";
 import {
   COST_PER_MINUTE_USD,
   TRANSCRIPTION_MODEL,
   estimateCostUsd,
-  transcribeClip,
 } from "./transcribe";
-import type { ClipResult, RawMarker, ResolvedMarker } from "./types";
+import { runUploadedRecording } from "./uploaded";
 
 const DEFAULT_OUT = "transcribe-output";
-
-class UserError extends Error {}
 
 /**
  * What this run has actually written so far.
@@ -92,6 +86,7 @@ function parseArgs(argv: string[]) {
     markers: "",
     meeting: "",
     recording: "",
+    fromStorage: false,
     dryRun: false,
     replacePending: false,
     force: false,
@@ -111,6 +106,9 @@ function parseArgs(argv: string[]) {
       case "--recording":
         args.recording = argv[++i] ?? "";
         break;
+      case "--from-storage":
+        args.fromStorage = true;
+        break;
       case "--out":
         args.out = argv[++i] ?? DEFAULT_OUT;
         break;
@@ -129,6 +127,8 @@ function parseArgs(argv: string[]) {
         break;
       case "--prod":
         break; // handled in ../lib before anything loads
+      case "--ci":
+        throw new UserError("--ci belongs to `npm run transcribe:ci`, which only the GitHub workflow runs.");
       default:
         if (arg.startsWith("--")) {
           throw new UserError(`Unknown flag ${arg}.`);
@@ -136,18 +136,36 @@ function parseArgs(argv: string[]) {
     }
   }
 
+  if (args.fromStorage) {
+    // The uploaded-recording path has its own fixed safeguards, and none of
+    // the flags below would mean anything to it.
+    if (!args.meeting) {
+      throw new UserError("--from-storage needs --meeting <id>: it processes that meeting's uploaded recording.");
+    }
+    if (args.recording || args.markers || args.dryRun || args.replacePending || args.force || args.yes) {
+      throw new UserError(
+        "--from-storage takes only --meeting (and --prod). It processes the recording uploaded in the app, " +
+          "only while the meeting is \"uploaded\", and refuses any meeting that already has words.",
+      );
+    }
+    return args;
+  }
+
   if (!args.markers && !args.meeting) {
     throw new UserError(
       "Pass either --markers <path> or --meeting <id> --recording <path>. Examples:\n" +
         "  npm run transcribe:dry -- --markers recordings/2026-05-08.markers.json\n" +
-        "  npm run transcribe     -- --meeting <id> --recording recordings/2026-05-08.m4a",
+        "  npm run transcribe     -- --meeting <id> --recording recordings/2026-05-08.m4a\n" +
+        "  npm run transcribe     -- --meeting <id> --from-storage",
     );
   }
   if (args.markers && args.meeting) {
-    throw new UserError("Pass --markers or --meeting, not both â€” they are two ways to say the same thing.");
+    throw new UserError("Pass --markers or --meeting, not both — they are two ways to say the same thing.");
   }
   if (args.meeting && !args.recording) {
-    throw new UserError("--meeting also needs --recording <path>: the markers are in the database, the audio is not.");
+    throw new UserError(
+      "--meeting also needs --recording <path> (a local file), or --from-storage (the recording uploaded in the app).",
+    );
   }
   if (args.recording && !args.meeting) {
     throw new UserError('--recording only applies with --meeting. A markers file names its own recording.');
@@ -165,129 +183,14 @@ function parseArgs(argv: string[]) {
   return args;
 }
 
-/** Resolves names to person ids and works out each clip's start and end. */
-function resolveMarkers(
-  raw: RawMarker[],
-  index: NameIndex,
-  dryRun: boolean,
-): { markers: ResolvedMarker[]; warnings: string[] } {
-  const unmatched = new Map<string, number[]>();
-  const ambiguous: string[] = [];
-  const warnings: string[] = [];
-  const markers: ResolvedMarker[] = [];
-
-  const times = raw.map((m, i) => parseTime(m.at, `marker ${i + 1}`));
-
-  const lookup = (
-    name: string | null | undefined,
-    position: number,
-    role: string,
-  ): { id: string | null; name: string | null } => {
-    // An explicit null is intentional: "to be confirmed" for a recipient,
-    // "not recorded" for a giver. Only a name that matches nobody is a problem.
-    if (name === null || name === undefined) return { id: null, name: null };
-
-    const result = matchName(index, name);
-
-    if (result.kind === "matched") {
-      if (result.person.removed_at) {
-        warnings.push(
-          `marker ${position}: ${role} "${name}" matches ${result.person.name}, who has been removed from the member list.`,
-        );
-      }
-      return { id: result.person.id, name: result.person.name };
-    }
-
-    if (result.kind === "ambiguous") {
-      ambiguous.push(
-        `marker ${position}: ${role} "${name}" matches ${result.candidates.length} people - ${result.candidates.map((p) => p.name).join(", ")}. Make the spellings unique on the Members page.`,
-      );
-      return { id: null, name };
-    }
-
-    const seen = unmatched.get(name) ?? [];
-    seen.push(position);
-    unmatched.set(name, seen);
-    return { id: null, name };
-  };
-
-  raw.forEach((marker, i) => {
-    if (marker.end) return;
-
-    const isGuest = Boolean(marker.guest);
-
-    if (isGuest && !marker.guestEmail?.trim()) {
-      warnings.push(
-        `marker ${i + 1} at ${formatTime(times[i])}: guest word with no email yet${marker.guestLabel?.trim() ? ` (${marker.guestLabel.trim()})` : ""}. It will wait in the review queue until an admin adds one.`,
-      );
-    }
-
-    const recipient = isGuest
-      ? { id: null, name: null }
-      : lookup(marker.recipient, i + 1, "recipient");
-    const giver = lookup(marker.giver, i + 1, "giver");
-
-    markers.push({
-      index: i + 1,
-      clientId: marker.clientId ?? null,
-      startSec: times[i],
-      // The boundary is the next marker of any kind, including a guest or an
-      // end marker. The final marker runs to the end of the recording.
-      endSec: i + 1 < times.length ? times[i + 1] : undefined,
-      recipientId: recipient.id,
-      recipientName: recipient.name,
-      giverId: giver.id,
-      giverName: giver.name,
-      addendum: Boolean(marker.addendum),
-      isGuest,
-      guestEmail: marker.guestEmail?.trim() || null,
-      guestLabel: marker.guestLabel?.trim() || null,
-      guestSentAt: marker.guestSentAt ?? null,
-      note: marker.note,
-    });
-  });
-
-  if (ambiguous.length > 0) {
-    throw new UserError(`Ambiguous names:\n  - ${ambiguous.join("\n  - ")}`);
-  }
-
-  if (unmatched.size > 0) {
-    const lines = [...unmatched.entries()].map(
-      ([name, positions]) =>
-        `"${name}" (marker${positions.length === 1 ? "" : "s"} ${positions.join(", ")})`,
-    );
-
-    if (!dryRun) {
-      throw new UserError(
-        `${unmatched.size} name${unmatched.size === 1 ? "" : "s"} did not match anyone on the member list:\n` +
-          `  - ${lines.join("\n  - ")}\n\n` +
-          `Add them on the Members page, or add the spelling as a variant, then run again.\n` +
-          `Use null for a recipient who is genuinely to be confirmed.\n\n` +
-          `On the member list now:\n  ${index.people.map(describePerson).join("\n  ")}`,
-      );
-    }
-
-    warnings.push(
-      `${unmatched.size} unmatched name${unmatched.size === 1 ? "" : "s"}, allowed because this is a dry run: ${lines.join("; ")}`,
-    );
-  }
-
-  return { markers, warnings };
-}
-
-function slug(name: string | null): string {
-  if (!name) return "tbc";
-  return (
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "")
-      .slice(0, 32) || "tbc"
-  );
-}
-
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+
+  if (args.fromStorage) {
+    process.exitCode = await runUploadedRecording(args.meeting);
+    return;
+  }
+
   // Before anything reads: --meeting loads markers from the database.
   printEnvironmentBanner();
   const db = admin();
@@ -317,15 +220,7 @@ async function main() {
   }
 
   const { markers, warnings } = resolveMarkers(file.markers, people, args.dryRun);
-
-  if (recordingDuration !== null) {
-    const past = markers.filter((m) => m.startSec >= recordingDuration);
-    if (past.length > 0) {
-      throw new UserError(
-        `${past.length} marker${past.length === 1 ? " starts" : "s start"} at or after the end of the recording (${formatTime(recordingDuration)}): markers ${past.map((m) => m.index).join(", ")}.`,
-      );
-    }
-  }
+  assertMarkersWithinRecording(markers, recordingDuration);
 
   for (const warning of warnings) console.warn(`  ! ${warning}`);
   if (warnings.length > 0) console.log("");
@@ -335,7 +230,7 @@ async function main() {
   // --meeting names the meeting outright, so there is nothing to resolve: the
   // date lookup exists only for a markers file, which names a date rather than
   // a meeting, and a date can belong to several meetings. Everything
-  // downstream â€” clip paths, the output folder, results.json â€” reads this one
+  // downstream — clip paths, the output folder, results.json — reads this one
   // variable, so this is the only place a meeting is decided.
   let meetingId = args.meeting;
   created.meetingId = meetingId;
@@ -370,7 +265,7 @@ async function main() {
 
     if (reviewedCount > 0) {
       console.log(
-        `  ${reviewedCount} reviewed word${reviewedCount === 1 ? "" : "s"} in this meeting â€” never touched by this script.`,
+        `  ${reviewedCount} reviewed word${reviewedCount === 1 ? "" : "s"} in this meeting — never touched by this script.`,
       );
     }
 
@@ -433,170 +328,71 @@ async function main() {
     `Cutting ${markers.length} clip${markers.length === 1 ? "" : "s"}, transcribing with ${TRANSCRIPTION_MODEL} and ${keywords.length} name hints.\n`,
   );
 
-  const results: ClipResult[] = [];
-  /** Recipient id -> the word id created for them in this run, for addenda. */
-  const wordByRecipient = new Map<string, string>();
-  /** Storage path -> the local file, so the join never re-downloads. */
-  const localClips = new Map<string, string>();
-  /** Words whose audio needs building once all their segments exist. */
-  const touchedWordIds = new Set<string>();
-  let wordsCreated = 0;
-  let addendaAttached = 0;
-  let guestWordsCreated = 0;
-  let guestsSkipped = 0;
-
-  for (const marker of markers) {
-    // That guest word has already been emailed, discarded or expired, and its
-    // content deleted. Transcribing the audio again would rebuild exactly what
-    // the guest was told had been thrown away.
-    if (marker.isGuest && marker.guestSentAt && !args.dryRun) {
+  const outcome = await processMarkers({
+    db,
+    markers,
+    recordingPath,
+    meetingId,
+    clipsDir,
+    keywords,
+    dryRun: args.dryRun,
+    labelFor: namedLabel,
+    onGuestSkipped: (marker) =>
       console.log(
-        `  marker ${marker.index}: guest word already dealt with on ${marker.guestSentAt.slice(0, 10)} - skipped.`,
-      );
-      guestsSkipped += 1;
-      continue;
-    }
-
-    // A guest has no recipient, so slugging the (null) name produced "tbc",
-    // which read as an unconfirmed member. Name them as guests, with the
-    // operator's label when there is one.
-    const label = marker.isGuest
-      ? `${String(marker.index).padStart(2, "0")}-guest${
-          marker.guestLabel ? `-${slug(marker.guestLabel)}` : ""
-        }`
-      : `${String(marker.index).padStart(2, "0")}-${slug(marker.recipientName)}`;
-    const clipPath = join(clipsDir, `${label}.${CLIP_EXTENSION}`);
-    const span = marker.endSec
-      ? `${formatTime(marker.startSec)}-${formatTime(marker.endSec)}`
-      : `${formatTime(marker.startSec)}-end`;
-
-    process.stdout.write(`  ${label.padEnd(34)} ${span.padEnd(22)}`);
-
-    await cutClip({
-      input: recordingPath,
-      output: clipPath,
-      startSec: marker.startSec,
-      endSec: marker.endSec,
-    });
-    assertUploadable(clipPath, `Clip ${label}`);
-
-    const durationSec = (await probeDurationSeconds(clipPath)) ?? 0;
-    const transcript = await transcribeClip({ file: clipPath, keywords });
-
-    const result: ClipResult = { marker, clipPath, durationSec, transcript };
-
-    if (!args.dryRun) {
-      // Every clip is uploaded as its own segment's audio, addenda included.
-      // That is what was missing before: an addendum had a transcript but no
-      // sound, so a word's audio stopped at its first segment.
-      const objectName = `${randomUUID()}-${label}.${CLIP_EXTENSION}`;
-      const storagePath = await uploadClip(db, {
-        clipPath,
-        clipsDir,
-        meetingId,
-        objectName,
-      });
-      // Remembered so the join below reads the local file instead of
-      // downloading back what was just sent.
-      localClips.set(storagePath, clipPath);
-      if (marker.isGuest) created.guestClips += 1;
-      else created.clips.push(storagePath);
-
-      if (marker.isGuest) {
-        // A guest word is never a `word` row and never visible to members:
-        // the storage policy only grants a clip to a member when it belongs
-        // to an approved word, and no word points at this one.
-        const guestWordId = await createGuestWord(db, {
-          meetingId,
-          guestEmail: marker.guestEmail,
-          guestLabel: marker.guestLabel,
-          transcript,
-          storagePath,
-          // Links the row back to the console tap, so collecting the address
-          // in the console updates this row too.
-          markerClientId: marker.clientId,
-        });
-        result.guestWordId = guestWordId;
-        result.storagePath = storagePath;
-        created.guestWords.push(
-          `marker ${marker.index} at ${formatTime(marker.startSec)}`,
-        );
-        guestWordsCreated += 1;
-      } else if (marker.addendum) {
-        const target = marker.recipientId
-          ? wordByRecipient.get(marker.recipientId)
-          : undefined;
-
-        if (!target) {
-          throw new UserError(
-            `marker ${marker.index}: addendum for ${marker.recipientName ?? "unknown"} has no earlier word in this run to attach to. An addendum must follow that person's first word in the same markers file.`,
+        `  marker ${marker.index}: guest word already dealt with on ${marker.guestSentAt?.slice(0, 10)} - skipped.`,
+      ),
+    onClipStart: (_marker, label, span) =>
+      process.stdout.write(`  ${label.padEnd(34)} ${span.padEnd(22)}`),
+    onClipDone: (_result, words) => console.log(`${words} words transcribed`),
+    onEvent: (event) => {
+      switch (event.kind) {
+        case "clip-uploaded":
+          if (event.guest) created.guestClips += 1;
+          else created.clips.push(event.path);
+          break;
+        case "guest-word-saved":
+          created.guestWords.push(
+            `marker ${event.marker.index} at ${formatTime(event.marker.startSec)}`,
           );
-        }
-
-        await addSegment(db, {
-          wordId: target,
-          startSec: marker.startSec,
-          endSec: marker.endSec,
-          transcript,
-          audioClipPath: storagePath,
-        });
-        result.attachedToWordId = target;
-        result.storagePath = storagePath;
-        touchedWordIds.add(target);
-        created.addenda.push(marker.recipientName ?? `marker ${marker.index}`);
-        addendaAttached += 1;
-      } else {
-        const wordId = await createWord(db, {
-          meetingId,
-          recipientId: marker.recipientId,
-          giverId: marker.giverId,
-        });
-
-        await addSegment(db, {
-          wordId,
-          startSec: marker.startSec,
-          endSec: marker.endSec,
-          transcript,
-          audioClipPath: storagePath,
-        });
-
-        if (marker.recipientId) wordByRecipient.set(marker.recipientId, wordId);
-        result.wordId = wordId;
-        result.storagePath = storagePath;
-        touchedWordIds.add(wordId);
-        created.words.push(marker.recipientName ?? `(to be confirmed) marker ${marker.index}`);
-        wordsCreated += 1;
+          break;
+        case "addendum-attached":
+          created.addenda.push(event.marker.recipientName ?? `marker ${event.marker.index}`);
+          break;
+        case "word-created":
+          created.words.push(
+            event.marker.recipientName ?? `(to be confirmed) marker ${event.marker.index}`,
+          );
+          break;
       }
-    } else if (marker.isGuest) {
-      guestWordsCreated += 1;
-    } else if (!marker.addendum) {
-      wordsCreated += 1;
-    } else {
-      addendaAttached += 1;
-    }
+    },
+  });
 
-    results.push(result);
-    const words = transcript.split(/\s+/).filter(Boolean).length;
-    console.log(`${words} words transcribed`);
-  }
+  const { results, wordsCreated, addendaAttached, guestWordsCreated, guestsSkipped } = outcome;
 
   // ---- build each word's playable audio -------------------------------------
-  // Deferred until now because a word's audio depends on how many segments it
-  // ends up with, and an addendum can arrive several markers later.
   let joined = 0;
-  if (!args.dryRun && touchedWordIds.size > 0) {
+  if (!args.dryRun && outcome.touchedWordIds.size > 0) {
     console.log("");
-    for (const wordId of touchedWordIds) {
-      const sync = await syncWordAudio(db, wordId, { localClips, meetingId });
-      if (sync.strategy === "joined") {
-        joined += 1;
-        console.log(`  joined a multi-segment word into one clip`);
-      }
-    }
+    joined = await buildWordAudio(db, outcome, meetingId, () =>
+      console.log(`  joined a multi-segment word into one clip`),
+    );
   }
 
+  // The console's meeting.status is never written here: an ended meeting
+  // stays ended. Only recording_status records that the words exist.
   if (!args.dryRun) {
-    await markMeetingRecorded(db, meetingId);
+    const marked = await markMeetingTranscribed(db, meetingId);
+    if (marked.kind === "ready" && marked.deletedUpload) {
+      console.log("\n  Deleted the recording that was uploaded in the app; it is no longer needed.");
+    } else if (marked.kind === "left") {
+      console.warn(
+        `\n  ! This meeting also has a recording uploaded in the app, currently "${marked.recordingStatus}".\n` +
+          `    That run will now find these words and stop as failed rather than duplicate them.`,
+      );
+    } else if (marked.kind === "error") {
+      // The words are saved either way; this is only the review queue's label.
+      console.warn(`\n  ! The words are saved, but the meeting could not be marked ready: ${marked.message}`);
+    }
   }
 
   // ---- results.json, written for both modes ---------------------------------
@@ -692,7 +488,7 @@ async function main() {
     console.log(`\n${wordsCreated} pending word${wordsCreated === 1 ? "" : "s"} are waiting in the review queue.`);
     if (guestWordsCreated > 0) {
       console.log(
-        `${guestWordsCreated} guest word${guestWordsCreated === 1 ? "" : "s"} too â€” add any missing email, then approve to send. They are deleted after 7 days either way.`,
+        `${guestWordsCreated} guest word${guestWordsCreated === 1 ? "" : "s"} too — add any missing email, then approve to send. They are deleted after 7 days either way.`,
       );
     }
     console.log(
@@ -795,4 +591,3 @@ function reportWhatWasCreated() {
       "Reviewed words are never touched. Guest words are replaced by marker, not duplicated.\n",
   );
 }
-

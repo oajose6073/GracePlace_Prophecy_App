@@ -3,10 +3,19 @@ import { timingSafeEqual } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
 
 import { expireGuestWords } from "@/lib/guest-expiry";
+import { sweepRecordings } from "@/lib/recording-lifecycle";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 /**
- * Daily guest-word expiry, called by the Vercel cron in vercel.json.
+ * Daily cleanup, called by the Vercel cron in vercel.json:
+ *
+ *   - guest-word expiry (lib/guest-expiry.ts)
+ *   - meeting recordings (lib/recording-lifecycle.ts): delete any recording
+ *     uploaded more than 7 days ago, delete stray files in the recordings
+ *     bucket, and mark runs that stalled as failed so "Try again" appears
+ *
+ * The path still says "guests-expire" because Vercel's cron is pointed at it;
+ * renaming it means changing vercel.json in the same deploy.
  *
  * Secured by CRON_SECRET. When that variable is set on the project, Vercel
  * sends it on every cron invocation as `Authorization: Bearer <secret>`, so
@@ -16,8 +25,8 @@ import { createAdminClient } from "@/lib/supabase/admin";
  * service-role client. That is why the secret matters: without it this route
  * would let anyone on the internet delete guest words on demand.
  *
- * The response carries counts only. No address, label or transcript ever
- * reaches the response body or Vercel's logs.
+ * The response carries counts only. No address, label, transcript or name
+ * ever reaches the response body or Vercel's logs.
  */
 export const dynamic = "force-dynamic";
 
@@ -47,20 +56,37 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ ok: false, error: "Unauthorised." }, { status: 401 });
   }
 
-  try {
-    const result = await expireGuestWords(createAdminClient());
+  const db = createAdminClient();
 
-    return NextResponse.json({
-      ok: true,
-      expired: result.expired.length,
-      clipsDeleted: result.clipsDeleted,
-      markersCleared: result.markersCleared,
-      rowsDeleted: result.rowsDeleted,
-    });
-  } catch (err) {
-    return NextResponse.json(
-      { ok: false, error: err instanceof Error ? err.message : "Expiry failed." },
-      { status: 500 },
-    );
-  }
+  // Run separately, so one failing never stops the other.
+  const [guests, recordings] = await Promise.allSettled([
+    expireGuestWords(db),
+    sweepRecordings(db),
+  ]);
+
+  const body = {
+    ok: guests.status === "fulfilled" && recordings.status === "fulfilled",
+    guests:
+      guests.status === "fulfilled"
+        ? {
+            expired: guests.value.expired.length,
+            clipsDeleted: guests.value.clipsDeleted,
+            markersCleared: guests.value.markersCleared,
+            rowsDeleted: guests.value.rowsDeleted,
+          }
+        : {
+            error: guests.reason instanceof Error ? guests.reason.message : "Expiry failed.",
+          },
+    recordings:
+      recordings.status === "fulfilled"
+        ? recordings.value
+        : {
+            error:
+              recordings.reason instanceof Error
+                ? recordings.reason.message
+                : "Recording cleanup failed.",
+          },
+  };
+
+  return NextResponse.json(body, { status: body.ok ? 200 : 500 });
 }
